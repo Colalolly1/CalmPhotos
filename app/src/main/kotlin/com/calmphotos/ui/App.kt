@@ -1,5 +1,6 @@
 package com.calmphotos.ui
 
+import android.content.ContentUris
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -70,6 +71,12 @@ fun CalmPhotosApp(
     // unfavourited) the viewer shows the one that took its place.
     var viewerIndex by remember { mutableIntStateOf(0) }
     var viewerInfo by remember { mutableStateOf(false) }
+    // The photo open in the editor, which sits over the viewer.
+    var editing by remember { mutableStateOf<MediaItem?>(null) }
+    // The copy the editor last saved: the viewer goes to it once the library
+    // has it, and says where it went.
+    var jumpTo by remember { mutableStateOf<Long?>(null) }
+    var savedCopy by remember { mutableStateOf<SavedNote?>(null) }
     var selection by remember { mutableStateOf<Set<Long>?>(null) }
     var showMonths by remember { mutableStateOf(false) }
     var showMore by remember { mutableStateOf(false) }
@@ -203,6 +210,15 @@ fun CalmPhotosApp(
         binNote = false
     }
 
+    // The editor belongs to the open photo and goes when the viewer does. The
+    // note about a saved copy stays only while that copy, or the photo it came
+    // from, is the one in front.
+    LaunchedEffect(viewerId) {
+        val open = viewerId
+        if (open == null) { editing = null; jumpTo = null }
+        if (savedCopy?.let { open == it.copy || open == it.from } != true) savedCopy = null
+    }
+
     if (!hasPermission) { PermissionScreen(onRequestPermission); return }
 
     // Volume down and up: a screen of the wall, or one photo in the viewer, with
@@ -210,7 +226,7 @@ fun CalmPhotosApp(
     SideEffect {
         pages.app = { forward ->
             when {
-                notice != null || confirmForever != null || showMonths || showMore -> false
+                notice != null || confirmForever != null || showMonths || showMore || editing != null -> false
                 viewerId != null -> pages.viewer?.invoke(forward) ?: false
                 else -> {
                     val target = if (tab == Tab.ALBUMS && liveAlbum == null) albumsList else gridState
@@ -394,13 +410,32 @@ fun CalmPhotosApp(
                     onToggleFavourite = { vm.toggleFavourite(it.id) },
                     onShare = { share(listOf(it)) },
                     onDelete = { trash(listOf(it)) },
-                    note = if (binNote) BIN_NOTE else null,
-                    onNoteDone = { binNote = false },
+                    note = savedCopy?.text ?: if (binNote) BIN_NOTE else null,
+                    onNoteDone = { if (savedCopy != null) savedCopy = null else binNote = false },
                     inBin = inBin,
                     onRestore = { restore(listOf(it)) },
                     onDeleteForever = { confirmForever = listOf(it) },
+                    onEdit = { editing = it },
+                    jumpTo = jumpTo,
+                    onJumped = { jumpTo = null },
                 )
             }
+        }
+        // Over the viewer, which stays put underneath and keeps the bars hidden.
+        // The editor has its own Back.
+        editing?.let { item ->
+            Editor(
+                item = item,
+                onClose = { editing = null },
+                onSaved = { saved ->
+                    editing = null
+                    val copy = ContentUris.parseId(saved.uri)
+                    jumpTo = copy
+                    savedCopy = SavedNote(copy, item.id, "Saved as a new photo in ${saved.album}. The original is unchanged.")
+                    // The media store usually says so itself; this makes sure.
+                    vm.reload()
+                },
+            )
         }
         confirmForever?.takeIf { it.isNotEmpty() }?.let { items ->
             Sheet(onDismiss = { confirmForever = null }) {
@@ -467,6 +502,9 @@ private fun TitleBlock(
         Spacer(Modifier.height(4.dp))
     }
 }
+
+/** A line about an edited copy: which photo it is, which it came [from], and what to say. */
+private class SavedNote(val copy: Long, val from: Long, val text: String)
 
 /** Where binned photos go: the app's own album, not the Files app. */
 private const val BIN_NOTE = "Moved to Recently deleted, in Albums. Kept there for 30 days."
@@ -535,7 +573,7 @@ private fun SelectionBar(count: Int, onShare: () -> Unit, onDelete: () -> Unit, 
 
 /** Bottom sheet drawn by hand: a scrim and a white panel, no animation. */
 @Composable
-private fun Sheet(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+internal fun Sheet(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     Box(Modifier.fillMaxSize().background(Ink.scrim).clickable(onClick = onDismiss), contentAlignment = Alignment.BottomCenter) {
         Column(
             Modifier.fillMaxWidth().background(Ink.white).clickable(enabled = false) {}

@@ -56,6 +56,7 @@ import com.calmphotos.data.MediaItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 /** Past this zoom the screen-sized decode starts to look soft. */
 private const val SHARP_AT = 1.5f
@@ -72,12 +73,22 @@ private const val MAX_ZOOM = 6f
 /** Where a double-tap takes a photo at rest. */
 private const val DOUBLE_TAP_ZOOM = 2.5f
 
+/** How far a finger travels up or down before it counts as a flick. */
+private val FLICK = 80.dp
+
+/** The black between one photo and the next while a swipe is under way. */
+private val PAGE_GAP = 16.dp
+
 /**
- * Full-screen viewer. The picture has the whole screen: the phone's status and
- * navigation bars are hidden while it is open, and the words float over the
- * picture rather than taking space from it. One tap hides them, another brings
- * them back. Swipe between photos, pinch or double-tap to zoom. Videos show
- * their first frame and play here when tapped, with the words out of the way.
+ * Full-screen viewer, laid out the way the big phone galleries are. A photo
+ * opens with nothing over it: the picture on black with the whole screen, the
+ * phone's status and navigation bars hidden. One tap brings the words, white
+ * and laid over the picture rather than taking space from it, with no lines
+ * or panels around them; another tap puts them away, and so does zooming in.
+ * Most photos leave black above and below, and the words sit there; a photo
+ * tall enough to reach under them shows through a dark veil. Swipe between
+ * photos, pinch or double-tap to zoom, flick up for Info, flick down to close.
+ * Videos show their first frame and play here when tapped.
  *
  * [startIndex] is the app's record of what is open, and it follows every swipe
  * through [onCurrent]. The words and labels go by it rather than the pager's
@@ -103,6 +114,9 @@ fun Viewer(
     inBin: Boolean = false,
     onRestore: (MediaItem) -> Unit = {},
     onDeleteForever: (MediaItem) -> Unit = {},
+    onEdit: (MediaItem) -> Unit = {},
+    jumpTo: Long? = null,
+    onJumped: () -> Unit = {},
 ) {
     if (items.isEmpty()) { onClose(); return }
     val openIndex = startIndex.coerceIn(0, items.size - 1)
@@ -113,17 +127,21 @@ fun Viewer(
     var playingId by remember { mutableStateOf<Long?>(null) }
     var autoPlay by remember { mutableStateOf(items[openIndex].isVideo) }
     var message by remember { mutableStateOf<String?>(null) }
-    // The words over the picture. A tap on a photo or a playing video hides or
-    // shows them; a video starting hides them. Hidden stays hidden from one
-    // photo to the next, so you can look through a run of them full screen.
-    var chrome by remember { mutableStateOf(true) }
+    // The words over the picture. A photo opens without them: nothing is on
+    // screen but the photo until you tap it. A tap shows them and another tap
+    // hides them, and they stay as you left them from one photo to the next.
+    var chrome by remember { mutableStateOf(false) }
     var paused by remember { mutableStateOf(false) }
     var videoView by remember { mutableStateOf<VideoView?>(null) }
     // Where a video stood when the app went to the background. Coming back
     // finds it there, paused, rather than starting over from the top with sound.
     var heldAt by remember { mutableStateOf<Pair<Long, Int>?>(null) }
-    // A video starting hides the words; one stopping brings them back, with its Play.
-    LaunchedEffect(playingId) { chrome = playingId == null; paused = false; heldAt = null }
+    // A video starting hides the words. Nothing brings them back but a tap: a
+    // video that ends goes back to its cover, which has its own Play.
+    LaunchedEffect(playingId) { if (playingId != null) chrome = false; paused = false; heldAt = null }
+    // Zooming in is for looking closely, so the words get out of the way. A tap
+    // brings them back.
+    LaunchedEffect(zoomed) { if (zoomed) chrome = false }
     val showChrome = chrome
     // Info is hidden with the other words; let it go, or Back would spend a
     // press closing something you can't see.
@@ -163,6 +181,12 @@ fun Viewer(
     LaunchedEffect(items) {
         if (pager.currentPage != openIndex) pager.scrollToPage(openIndex)
     }
+    // A copy the editor has just saved is opened as soon as the list has it.
+    val latestOnJumped by rememberUpdatedState(onJumped)
+    LaunchedEffect(jumpTo, items) {
+        val at = jumpTo?.let { id -> items.indexOfFirst { it.id == id } } ?: -1
+        if (at >= 0) { pager.scrollToPage(at); latestOnJumped() }
+    }
 
     // Moving to another photo stops whatever was playing, and landing on a video
     // starts it. Keyed on the item, so a list shifting under an open video
@@ -188,13 +212,25 @@ fun Viewer(
     }
     DisposableEffect(pages) { onDispose { pages.viewer = null } }
 
+    // Up asks for Info. Down puts Info away, and with nothing to put away it
+    // closes the photo.
+    val onFlick: (Boolean) -> Unit = { up ->
+        when {
+            up -> { chrome = true; onShowInfo(true) }
+            showInfo -> onShowInfo(false)
+            else -> onClose()
+        }
+    }
+
     // The picture fills the whole screen and never changes size. The words are
     // laid over it, so showing or hiding them can't make the picture jump.
-    Box(Modifier.fillMaxSize().background(Ink.white)) {
+    CompositionLocalProvider(LocalOnBlack provides true) {
+    Box(Modifier.fillMaxSize().background(Ink.black)) {
         HorizontalPager(
             state = pager,
             userScrollEnabled = !zoomed,
             beyondBoundsPageCount = 1,
+            pageSpacing = PAGE_GAP,
             key = { page -> items[page].id },
             modifier = Modifier.fillMaxSize(),
         ) { page ->
@@ -208,6 +244,7 @@ fun Viewer(
                 onStop = { playingId = null; autoPlay = false },
                 onError = { why -> playingId = null; autoPlay = false; message = why },
                 onTap = { chrome = !chrome },
+                onFlick = onFlick,
                 onViewReady = { v -> videoView = v },
                 // Swiping between two videos can release the old view after the
                 // new one is made, so only the view in hand is let go.
@@ -218,6 +255,7 @@ fun Viewer(
                 isCurrent = page == pager.currentPage,
                 onZoomChanged = { z -> if (page == pager.currentPage) zoomed = z },
                 onTap = { chrome = !chrome },
+                onFlick = onFlick,
             )
         }
 
@@ -229,7 +267,7 @@ fun Viewer(
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .swallowTaps()
-                    .background(Ink.white)
+                    .background(Ink.veil)
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
             ) {
                 Row(
@@ -238,12 +276,11 @@ fun Viewer(
                 ) {
                     Word("← Photos", onClick = onClose)
                     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(dayLabel(current.takenAt.toLocalDate()), style = Type.dayHeader.copy(fontSize = 15.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(timeLabel(current.takenAt) + "  ·  ${openIndex + 1} of ${items.size}", style = Type.dayMeta)
+                        Text(dayLabel(current.takenAt.toLocalDate()), style = Type.dayHeader.copy(fontSize = 15.sp, color = Ink.white), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(timeLabel(current.takenAt) + "  ·  ${openIndex + 1} of ${items.size}", style = Type.dayMeta.copy(color = Ink.dim))
                     }
                     Word(if (showInfo) "Close" else "Info") { onShowInfo(!showInfo) }
                 }
-                Hairline()
             }
         }
 
@@ -256,15 +293,15 @@ fun Viewer(
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .swallowTaps()
-                    .background(Ink.white)
+                    .background(Ink.veil)
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)),
             ) {
                 line?.let { text ->
                     Row(
-                        Modifier.fillMaxWidth().background(Ink.paper).padding(start = 14.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+                        Modifier.fillMaxWidth().padding(start = 18.dp, end = 10.dp, top = 2.dp, bottom = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(text, style = Type.label, modifier = Modifier.weight(1f))
+                        Text(text, style = Type.label.copy(color = Ink.white), modifier = Modifier.weight(1f))
                         Word("OK", quiet = true) { if (message != null) message = null else onNoteDone() }
                     }
                 }
@@ -272,7 +309,6 @@ fun Viewer(
                 if (showInfo && showChrome) InfoPanel(current)
 
                 if (showChrome) {
-                    Hairline()
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 10.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -297,12 +333,48 @@ fun Viewer(
                                     }
                                     Word("Stop") { playingId = null; autoPlay = false }
                                 } else Word("Open in…", quiet = true) { message = openExternally(ctx, current) }
-                            }
+                            } else Word("Edit") { onEdit(current) }
                             Word("Delete", quiet = true) { onDelete(current) }
                         }
                     }
                 }
             }
+        }
+    }
+    }
+}
+
+/**
+ * A flick up or down with one finger, on a picture at rest. Once the finger is
+ * plainly going up or down the drag is taken, so it can't also count as a tap
+ * and hide the words. A swipe sideways is left alone for the pager, and so is
+ * anything with two fingers.
+ */
+private fun Modifier.flick(enabled: () -> Boolean, onFlick: (up: Boolean) -> Unit): Modifier = pointerInput(Unit) {
+    val far = FLICK.toPx()
+    val slop = viewConfiguration.touchSlop
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        var live = enabled()
+        var ours = false
+        var travel = Offset.Zero
+        while (true) {
+            val event = awaitPointerEvent()
+            val finger = event.changes.firstOrNull { it.id == down.id }
+            if (event.changes.count { it.pressed } > 1) live = false
+            if (finger == null || !finger.pressed) {
+                // A gesture the system took over ends with a lift that is
+                // already spent; a real one does not.
+                if (live && ours && finger != null && !finger.isConsumed && abs(travel.y) > far) onFlick(travel.y < 0)
+                break
+            }
+            if (!live) continue
+            travel = finger.position - down.position
+            if (!ours) {
+                if (abs(travel.y) > slop && abs(travel.y) > 2 * abs(travel.x)) ours = true
+                else if (abs(travel.x) > slop) live = false
+            }
+            if (ours) finger.consume()
         }
     }
 }
@@ -381,6 +453,7 @@ private fun ZoomablePhoto(
     isCurrent: Boolean,
     onZoomChanged: (Boolean) -> Unit,
     onTap: () -> Unit,
+    onFlick: (up: Boolean) -> Unit = {},
 ) {
     val ctx = LocalContext.current
     var scale by remember(item.id) { mutableFloatStateOf(1f) }
@@ -394,6 +467,7 @@ private fun ZoomablePhoto(
     // well inside the screen's.
     var picture by remember(item.id) { mutableStateOf(GeoSize.Unspecified) }
     val latestOnTap by rememberUpdatedState(onTap)
+    val latestOnFlick by rememberUpdatedState(onFlick)
     LaunchedEffect(scale) {
         onZoomChanged(scale > 1.01f)
         if (scale > SHARP_AT) sharp = true else if (scale <= 1.01f) sharp = false
@@ -458,6 +532,8 @@ private fun ZoomablePhoto(
         Modifier
             .fillMaxSize()
             .onSizeChanged { boxSize = it }
+            // Only at rest: once zoomed in, a finger going up or down is panning.
+            .flick(enabled = { scale <= 1.01f }) { up -> latestOnFlick(up) }
             .pointerInput(item.id) {
                 // Hand-rolled instead of detectTransformGestures, which consumes
                 // every drag once past touch slop — including one-finger swipes at
@@ -518,6 +594,7 @@ private fun VideoPage(
     onStop: () -> Unit,
     onError: (String) -> Unit,
     onTap: () -> Unit = {},
+    onFlick: (up: Boolean) -> Unit = {},
     onViewReady: (VideoView) -> Unit = {},
     onViewReleased: (VideoView) -> Unit = {},
     resumeAt: () -> Int? = { null },
@@ -525,10 +602,11 @@ private fun VideoPage(
     val ctx = LocalContext.current
     val latestResumeAt by rememberUpdatedState(resumeAt)
     val latestOnTap by rememberUpdatedState(onTap)
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+    val latestOnFlick by rememberUpdatedState(onFlick)
+    Box(Modifier.fillMaxSize().flick(enabled = { true }) { up -> latestOnFlick(up) }, contentAlignment = Alignment.Center) {
         if (playing) {
-            // The white sits behind the surface, not on it.
-            Box(Modifier.fillMaxSize().background(Ink.white))
+            // The black sits behind the surface, not on it.
+            Box(Modifier.fillMaxSize().background(Ink.black))
             // Plays here, on the phone's own codecs. Handing the video to another
             // app meant nothing happened at all when no installed app claimed that
             // format, which is easy to arrange on a phone kept this bare.
@@ -538,7 +616,7 @@ private fun VideoPage(
                     val video = VideoView(c).apply {
                         // No background here: VideoView is a SurfaceView, and an
                         // opaque background is painted straight over the video,
-                        // which showed as a white screen with sound.
+                        // which showed as a blank screen with sound.
                         setOnPreparedListener {
                             // Prepared again after the screen slept: back to the
                             // same moment, waiting for Resume.
@@ -550,7 +628,7 @@ private fun VideoPage(
                             onError("This phone can't decode ${item.mime.ifEmpty { "that format" }}. Try Open in… instead.")
                             true
                         }
-                        // No MediaController: its popup was another white bar over
+                        // No MediaController: its popup was another bar over
                         // the picture. Pause/Resume live in the app's own words.
                         setVideoURI(item.uri)
                         onViewReady(this)
@@ -632,7 +710,7 @@ private fun InfoPanel(item: MediaItem) {
             } catch (_: Exception) { }
         }
     }
-    Column(Modifier.fillMaxWidth().background(Ink.paper).padding(horizontal = PagePadding, vertical = 12.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = PagePadding, vertical = 12.dp)) {
         InfoRow("Taken", fullDateLabel(item.takenAt) + "  ·  " + timeLabel(item.takenAt))
         InfoRow("Folder", item.bucket)
         InfoRow("File", item.name)
@@ -646,8 +724,8 @@ private fun InfoPanel(item: MediaItem) {
 @Composable
 private fun InfoRow(label: String, value: String) {
     Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
-        Text(label, style = Type.label, modifier = Modifier.width(72.dp))
-        Text(value, style = Type.body.copy(fontSize = 13.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(label, style = Type.label.copy(color = Ink.dim), modifier = Modifier.width(72.dp))
+        Text(value, style = Type.body.copy(fontSize = 13.sp, color = Ink.white), maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 

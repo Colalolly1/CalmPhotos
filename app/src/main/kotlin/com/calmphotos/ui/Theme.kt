@@ -41,6 +41,13 @@ object Ink {
     val hairline = Color(0xFFB0B0B0)
     val paper = Color(0xFFF5F5F5)
     val scrim = Color(0x66000000)
+    // Quiet words on black, in the viewer and the editor. The mirror of grey on
+    // white: far enough from the black behind it to draw as solid text.
+    val dim = Color(0xFFC4C4C4)
+    // Behind the viewer's words. Nearly black, so the words stay crisp over a
+    // bright screenshot with writing of its own, but a photo reaching under
+    // them still shows faintly instead of being cut off by a bar.
+    val veil = Color(0xD9000000)
 }
 
 object Type {
